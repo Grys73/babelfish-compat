@@ -474,3 +474,64 @@ begin
   return sys.bbf_compat_objectproperty_c(id, property);
 end
 $function$;
+
+-- sys.all_columns (SSMS's Columns node, sp_columns, ...): the stock view checks
+-- has_column_privilege('schema.table', 'column', ...) by name for every column of every database before it keeps
+-- the current database's (~3.3 s for a full read on a box with 107k columns, 3.7 s for SSMS's Columns query of one
+-- table). The same check by oid and attnum, done only on the columns of `sys` and the current database's schemas
+-- (picked first in a fenced subquery; the CASE on s.oid keeps the check from being pushed below that join): 0.33 s,
+-- same rows in grafitex and master.
+create or replace view sys.all_columns as
+ SELECT (c.oid)::integer AS object_id,
+    (a.attname)::sys.sysname AS name,
+    (a.attnum)::integer AS column_id,
+    (t.oid)::integer AS system_type_id,
+    (t.oid)::integer AS user_type_id,
+    sys.tsql_type_max_length_helper(COALESCE(tsql_type_name.tsql_type_name, tsql_base_type_name.tsql_base_type_name), (a.attlen)::integer, a.atttypmod) AS max_length,
+        CASE
+            WHEN (a.atttypmod <> '-1'::integer) THEN sys.tsql_type_precision_helper(COALESCE(tsql_type_name.tsql_type_name, tsql_base_type_name.tsql_base_type_name), a.atttypmod)
+            ELSE sys.tsql_type_precision_helper(COALESCE(tsql_type_name.tsql_type_name, tsql_base_type_name.tsql_base_type_name), t.typtypmod)
+        END AS "precision",
+        CASE
+            WHEN (a.atttypmod <> '-1'::integer) THEN sys.tsql_type_scale_helper(COALESCE(tsql_type_name.tsql_type_name, tsql_base_type_name.tsql_base_type_name), a.atttypmod, false)
+            ELSE sys.tsql_type_scale_helper(COALESCE(tsql_type_name.tsql_type_name, tsql_base_type_name.tsql_base_type_name), t.typtypmod, false)
+        END AS scale,
+    (coll.collname)::sys.sysname AS collation_name,
+        CASE
+            WHEN a.attnotnull THEN (0)::sys."bit"
+            ELSE (1)::sys."bit"
+        END AS is_nullable,
+    (0)::sys."bit" AS is_ansi_padded,
+    (0)::sys."bit" AS is_rowguidcol,
+    ((a.attidentity <> ''::"char"))::sys."bit" AS is_identity,
+    ((a.attgenerated <> ''::"char"))::sys."bit" AS is_computed,
+    (0)::sys."bit" AS is_filestream,
+    (0)::sys."bit" AS is_replicated,
+    (0)::sys."bit" AS is_non_sql_subscribed,
+    (0)::sys."bit" AS is_merge_published,
+    (0)::sys."bit" AS is_dts_replicated,
+    (0)::sys."bit" AS is_xml_document,
+    0 AS xml_collection_id,
+    (COALESCE(d.oid, (0)::oid))::integer AS default_object_id,
+    (COALESCE(( SELECT pg_constraint.oid
+           FROM pg_constraint
+          WHERE ((pg_constraint.conrelid = t.oid) AND (pg_constraint.contype = 'c'::"char") AND (a.attnum = ANY (pg_constraint.conkey)))
+         LIMIT 1), (0)::oid))::integer AS rule_object_id,
+    (0)::sys."bit" AS is_sparse,
+    (0)::sys."bit" AS is_column_set,
+    (0)::sys.tinyint AS generated_always_type,
+    ('NOT_APPLICABLE'::sys."varchar")::sys.nvarchar(60) AS generated_always_type_desc
+   FROM (((((pg_attribute a
+     JOIN pg_class c ON ((c.oid = a.attrelid)))
+     JOIN pg_type t ON ((t.oid = a.atttypid)))
+     JOIN ( SELECT s_1.oid, s_1.nspname
+           FROM (pg_namespace s_1
+             LEFT JOIN sys.babelfish_namespace_ext ext ON (((s_1.nspname = ext.nspname) AND (ext.dbid = sys.db_id()))))
+          WHERE ((s_1.nspname = 'sys'::name) OR (ext.nspname IS NOT NULL))
+         OFFSET 0) s ON ((s.oid = c.relnamespace)))
+     LEFT JOIN pg_attrdef d ON (((c.oid = d.adrelid) AND (a.attnum = d.adnum))))
+     LEFT JOIN pg_collation coll ON ((coll.oid = a.attcollation))),
+    LATERAL sys.translate_pg_type_to_tsql(a.atttypid) tsql_type_name(tsql_type_name),
+    LATERAL sys.translate_pg_type_to_tsql(t.typbasetype) tsql_base_type_name(tsql_base_type_name)
+  WHERE ((NOT a.attisdropped) AND (c.relkind = ANY (ARRAY['r'::"char", 'v'::"char", 'm'::"char", 'f'::"char", 'p'::"char"])) AND (c.relispartition = false) AND CASE WHEN s.oid IS NULL THEN false ELSE has_column_privilege(a.attrelid, a.attnum, 'SELECT,INSERT,UPDATE,REFERENCES'::text) END AND (a.attnum > 0))
+;

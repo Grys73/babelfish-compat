@@ -194,6 +194,12 @@ Applied with `patch -p1` on top of the tags, in name order; a failing hunk stops
   owner when the object is visible, else NULL, as the C function answers; same results for 1,057 tables and
   views), everything else goes to the C function (`sys.bbf_compat_objectproperty_c`). SSMS's Tables query: 21 s
   before, 0.5 s after; the Views query 2 s. Ship the two together: the view alone made the Tables query slower.
+- `sys.all_columns` (SSMS's Columns node): the stock view calls `has_column_privilege('schema.table', 'column',
+  ...)` by name for every column of every database before it keeps the current database's (3.3 s for a full read
+  with 107k columns on the server). The check is now by oid and attnum and runs only on the columns of `sys` and
+  the current database's schemas, which a fenced subquery picks first (the `CASE` on `s.oid` stops the planner
+  from pushing the check down to the `pg_attribute` scan): 0.33 s, same rows in grafitex and master. SSMS's
+  Columns query for one table: 3.7 s before, 0.9 s after; the rest is other catalog views (indexes, keys).
 
 None of these is `SECURITY DEFINER`.
 
