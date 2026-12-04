@@ -174,6 +174,26 @@ Applied with `patch -p1` on top of the tags, in name order; a failing hunk stops
   `sys.spt_tablecollations_view` on `oid::integer`, so every call evaluated `sys.all_columns` for all
   databases (~15-20 ms). It now reads `sys.bbf_compat_spt_tablecollations_view` (same filters and expressions, raw
   oid) by index (~1 ms). Output identical (606 objects, 10207 columns compared over TDS).
+- `OBJECTPROPERTYEX`: the stock function first checks `EXISTS (... FROM sys.all_objects WHERE object_id = id)`,
+  which scans every catalog with a privilege check per row because `object_id` is a cast of the oid (~7 s per
+  call on a database with 9,000 objects). SSMS calls `OBJECTPROPERTYEX(object_id, 'IsSchemaBound')` once per
+  view when the Views node is expanded, so the node seemed to hang (279 views: about half an hour). The check
+  is now `sys.bbf_compat_object_visible(id)`: `sys.all_objects`' filters (an object of `sys` or of the current
+  database, the same privilege checks, triggers by their `pg_trigger` oid) applied to that one oid through the
+  catalog indexes (~0.7 ms). The C `OBJECTPROPERTY` alone is not enough: it answers for functions of other
+  databases. `BaseType` keeps the stock lookup. Same answers as `sys.all_objects` for all 92,394 catalog oids
+  in two databases; the SSMS Views query took 3.1 s.
+- SSMS's Tables node (`sys.tables` and `OBJECTPROPERTY(..., 'OwnerId')`): `sys.table_types_internal`, which
+  `sys.tables`, `sys.all_objects`, `sys.types` and `sys.table_types` use to leave out the tables of table types,
+  joined `pg_depend` on `objid` alone, so the index (which starts with `classid`) could not be used: ~15 ms per
+  table, 7 s per read of `sys.tables` on a database with 450 tables. The view is replaced with the same query plus
+  `classid = pg_class` (every such dependency has it, so no row changes): 43 ms. With `sys.tables` that cheap the
+  planner ran SSMS's owner join (`principal_id = ISNULL(principal_id, OBJECTPROPERTY(object_id, 'OwnerId'))`) as a
+  nested loop, calling the C `OBJECTPROPERTY` (~33 ms) for every table x principal pair. `sys.objectproperty` is
+  now a plpgsql wrapper with `COST 1000`: `OwnerId` of a table or view is answered from the catalogs (the schema
+  owner when the object is visible, else NULL, as the C function answers; same results for 1,057 tables and
+  views), everything else goes to the C function (`sys.bbf_compat_objectproperty_c`). SSMS's Tables query: 21 s
+  before, 0.5 s after; the Views query 2 s. Ship the two together: the view alone made the Tables query slower.
 
 None of these is `SECURITY DEFINER`.
 

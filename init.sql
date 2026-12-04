@@ -346,3 +346,131 @@ BEGIN
     order by colid;
 END;
 $procedure$;
+
+-- OBJECTPROPERTYEX. The stock body first checks that the object exists with
+-- EXISTS (SELECT ... FROM sys.all_objects WHERE object_id = id). object_id there is a cast of the oid, so no
+-- branch of that union uses an index: every call scans pg_class, pg_proc, pg_constraint and pg_attrdef with a
+-- privilege check per row (about 7 s per call on a database with 9,000 objects). SSMS's Views node calls
+-- OBJECTPROPERTYEX(object_id, 'IsSchemaBound') once per view, so expanding it took half an hour. The check below
+-- applies the same filters as sys.all_objects (an object of sys or of the current database, the same privilege
+-- checks) to that one oid in each catalog, through the oid indexes. The C OBJECTPROPERTY alone is not enough: it
+-- answers for functions of other databases. BaseType keeps the stock lookup (it needs the object's type).
+create or replace function sys.bbf_compat_object_visible(id integer) returns boolean
+language plpgsql stable as
+$function$
+declare o oid := id::oid;   -- object_id is oid::integer, so negative ids are the high oids
+begin
+  return exists (                      -- tables, views, sequences (all_objects' U, V, SO branches)
+           select 1 from pg_catalog.pg_class c
+             join pg_catalog.pg_namespace s on s.oid = c.relnamespace
+             left join sys.babelfish_namespace_ext ext on ext.nspname = s.nspname and ext.dbid = sys.db_id()
+            where c.oid = o and (s.nspname = 'sys' or ext.nspname is not null)
+              and (   (c.relkind = 'S')
+                   or (c.relkind = 'v' and has_table_privilege(c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER'))
+                   or (c.relkind in ('r', 'p') and c.relpersistence in ('p', 'u', 't')
+                       and (c.relkind = 'r' and (s.nspname = 'sys' or not c.relispartition)
+                            or c.relkind = 'p' and s.nspname <> 'sys' and not c.relispartition)
+                       -- not the table of a table type (sys.table_types_internal, which only the owner reads)
+                       and not (s.nspname <> 'sys' and c.relkind = 'r'
+                                and exists (select 1 from pg_catalog.pg_type pt where pt.oid = c.reltype and pt.typtype = 'c')
+                                and exists (select 1 from pg_catalog.pg_depend dep
+                                             where dep.classid = 'pg_catalog.pg_class'::regclass and dep.objid = c.oid
+                                               and dep.deptype = 'i'))
+                       and has_table_privilege(c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER'))))
+      or exists (                      -- table types (TT): the table of a table type of the current database
+           select 1 from pg_catalog.pg_class c     -- (sys.table_types' filters; that view takes ~150 ms a lookup)
+             join pg_catalog.pg_type pt on pt.oid = c.reltype and pt.typtype = 'c'
+             join pg_catalog.pg_namespace s on s.oid = c.relnamespace
+             join sys.babelfish_namespace_ext ext on ext.nspname = s.nspname and ext.dbid = sys.db_id()
+            where c.oid = o and c.relkind = 'r'
+              and exists (select 1 from pg_catalog.pg_depend dep
+                           where dep.classid = 'pg_catalog.pg_class'::regclass and dep.objid = c.oid and dep.deptype = 'i'))
+      or exists (                      -- foreign key, primary key, check constraints (F, PK, C)
+           select 1 from pg_catalog.pg_constraint k
+             join pg_catalog.pg_namespace s on s.oid = k.connamespace
+             left join sys.babelfish_namespace_ext ext on ext.nspname = s.nspname and ext.dbid = sys.db_id()
+            where k.oid = o and (s.nspname = 'sys' or ext.nspname is not null)
+              and (k.contype in ('f', 'p') or k.contype = 'c' and k.conrelid <> 0))
+      or exists (                      -- procedures and functions (P, FN, IF, TF, AF)
+           select 1 from pg_catalog.pg_proc p
+             join pg_catalog.pg_namespace s on s.oid = p.pronamespace
+             left join sys.babelfish_namespace_ext ext on ext.nspname = s.nspname and ext.dbid = sys.db_id()
+            where p.oid = o and p.prorettype <> 'pg_catalog.trigger'::regtype
+              and (s.nspname = 'sys' or ext.nspname is not null)
+              and p.proname <> 'pltsql_call_handler' and has_function_privilege(p.oid, 'EXECUTE'))
+      or exists (                      -- triggers (TR): all_objects lists them by the pg_trigger oid
+           select 1 from pg_catalog.pg_trigger tr
+             join pg_catalog.pg_proc p on p.oid = tr.tgfoid and p.prorettype = 'pg_catalog.trigger'::regtype
+             join pg_catalog.pg_namespace s on s.oid = p.pronamespace
+             left join sys.babelfish_namespace_ext ext on ext.nspname = s.nspname and ext.dbid = sys.db_id()
+            where tr.oid = o and (s.nspname = 'sys' or ext.nspname is not null)
+              and has_function_privilege(p.oid, 'EXECUTE'))
+      or exists (                      -- defaults (D)
+           select 1 from pg_catalog.pg_attrdef d
+             join pg_catalog.pg_attribute a on a.attrelid = d.adrelid and a.attnum = d.adnum
+             join pg_catalog.pg_class r on r.oid = d.adrelid
+             join pg_catalog.pg_namespace s on s.oid = r.relnamespace
+             left join sys.babelfish_namespace_ext ext on ext.nspname = s.nspname and ext.dbid = sys.db_id()
+            where d.oid = o and a.atthasdef and a.attgenerated = '' and (s.nspname = 'sys' or ext.nspname is not null)
+              and has_column_privilege(a.attrelid, a.attname, 'SELECT,INSERT,UPDATE,REFERENCES'));
+end
+$function$;
+grant execute on function sys.bbf_compat_object_visible(integer) to public;
+
+create or replace function sys.objectpropertyex(id integer, property sys."varchar") returns sys.sql_variant
+language plpgsql stable as
+$function$
+begin
+  property := pg_catalog.rtrim(lower(coalesce(property, '')));
+  if property = 'basetype' collate "C" then
+    return (select cast(ao.type as sys.sql_variant) from sys.all_objects ao where ao.object_id = id limit 1);
+  end if;
+  if not sys.bbf_compat_object_visible(id) then
+    return null;
+  end if;
+  return cast(sys.objectproperty(id, property) as sys.sql_variant);
+end
+$function$;
+
+-- sys.table_types_internal: the typrelid of every table type of the current database. sys.tables, sys.all_objects,
+-- sys.types and sys.table_types use it to leave out the tables behind table types. The stock view joins pg_depend
+-- on objid alone; pg_depend's index starts with classid, so each probe walked the whole index (~15 ms), once per
+-- table: reading sys.tables took 7 s on a database with 450 tables, and SSMS's Tables node reads it several times.
+-- The dependency of a table type's table is recorded with classid pg_class, so naming it changes no row and lets
+-- the index answer. Replaced in place: same column, owner and grants.
+create or replace view sys.table_types_internal as
+ select pt.typrelid
+   from pg_catalog.pg_type pt
+     join sys.schemas sch on pt.typnamespace = sch.schema_id
+     join pg_catalog.pg_depend dep on dep.classid = 'pg_catalog.pg_class'::regclass and pt.typrelid = dep.objid
+     join pg_catalog.pg_class pc on pc.oid = dep.objid
+  where pt.typtype = 'c' and dep.deptype = 'i' and pc.relkind = 'r';
+
+-- OBJECTPROPERTY(id, 'OwnerId'). The C function takes ~33 ms a call. SSMS's Tables and Views queries join
+-- sys.database_principals ON principal_id = ISNULL(principal_id, OBJECTPROPERTY(object_id, 'OwnerId')); when the
+-- planner runs that as a nested loop the call is made for every table x principal pair (with sys.tables fast, the
+-- Tables query of a 450-table database ran over 10 minutes). For a table or view the C function answers the owner
+-- of its schema (pg_namespace.nspowner) when the object is visible in the current database, else NULL (compared
+-- for all 757 tables and views of one database and 300 of others); that is answered here from the catalogs. Every
+-- other object and property goes to the C function, kept as sys.bbf_compat_objectproperty_c. COST 1000 tells the
+-- planner the call is not free, so it evaluates it once per row (hash join) instead of once per pair.
+create or replace function sys.bbf_compat_objectproperty_c(id integer, property sys."varchar") returns integer
+language c stable as 'babelfishpg_tsql', 'objectproperty_internal';
+grant execute on function sys.bbf_compat_objectproperty_c(integer, sys."varchar") to public;
+
+create or replace function sys.objectproperty(id integer, property sys."varchar") returns integer
+language plpgsql stable cost 1000 as
+$function$
+declare owner_id integer;
+begin
+  if pg_catalog.rtrim(pg_catalog.lower(property)) = 'ownerid' collate "C" then
+    select n.nspowner::integer into owner_id
+      from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+     where c.oid = id::oid and c.relkind in ('r', 'v');
+    if found then
+      return case when sys.bbf_compat_object_visible(id) then owner_id end;
+    end if;
+  end if;
+  return sys.bbf_compat_objectproperty_c(id, property);
+end
+$function$;
